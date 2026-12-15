@@ -27,7 +27,7 @@ MAPA = {
     'ABSOLUTA - BAIXADA': 'ABSOLUTA BAIXADA', 'ABSOLUTA - IMIRIM': 'ABSOLUTA IMIRIM', 'AMANTINI': 'AMANTINNI',
     'COTAC': 'COTAC', 'GRACIANO': 'GRACIANO', 'GUIAUTO': 'GUIAUTO', 'LAGOA NORTE': 'LAGOA NORTE', 'MARKA': 'MARKA',
     'MCV': 'MCV VALADARES', 'PEDRAGON DF': 'PEDRAGON BANDEIRANTES', 'NOVA SP': 'NOVA', 'PRIMARCA SP': 'PRIMARCA',
-    'SIMCAUTO': 'SIMCAUTO', 'TAUBATÉ': 'TAUBATÉ', 'VESSA - VILA VELHA': 'VESSA- VILA VELHA',
+    'SIMCAUTO': 'SIMCAUTO', 'TAUBATÉ': 'TAUBATÉ', 'VESSA - VILA VELHA': 'VESSA- VILA VELHA', 'PIANNA': 'PIANNA',
 }
 MAPAN = {norm(k): v for k, v in MAPA.items()}
 MESES = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez']
@@ -116,11 +116,12 @@ def main():
     obj = {'lido': agora.strftime('%Y-%m-%d %H:%M'), 'mes': f'{MESES[agora.month - 1]}/{agora:%y}', 'n': len(unidades),
            'total': total, 'dia': dia, 'unidades': mapeadas}
 
-    # nada mudou desde a última leitura? então não grava (evita commits à toa)
+    # nada mudou? então só regrava 1 vez por hora, para a hora da leitura no painel continuar verdadeira (evita commits à toa)
     if os.path.exists('vendas.json'):
         try:
             ant = decifrar(json.load(open('vendas.json', encoding='utf-8')))
-            if ant and ant.get('mes') == obj['mes'] and ant.get('total') == total and ant.get('dia') == dia and ant.get('unidades') == mapeadas:
+            if ant and ant.get('mes') == obj['mes'] and ant.get('total') == total and ant.get('dia') == dia and ant.get('unidades') == mapeadas \
+                    and 0 <= (agora.replace(tzinfo=None) - datetime.strptime(ant['lido'], '%Y-%m-%d %H:%M')).total_seconds() < 55 * 60:
                 print('Sem mudança nas vendas; vendas.json mantido.')
                 return
         except Exception:
