@@ -76,8 +76,78 @@ function mostrar(html, vendas){
   if(vendas){ f.addEventListener('load', () => { try{ if(f.contentWindow.__aplicarVendas) f.contentWindow.__aplicarVendas(vendas); }catch(e){} }); }
   f.srcdoc = html;
   document.body.append(f); $('#cofre').hidden = true; document.body.dataset.estado = 'aberto'; document.title = 'Painel Concessionárias';
-  CT = P && P.ct;
+  CT = P && P.ct; f.addEventListener('load', () => { sincronizar(); });
 }
+// ---- Sincronização entre aparelhos (16/12/2026): marcas "mensagem enviada" e "já li". O endereço e a chave vêm de sinc.json (criptografado; sem ele, nada muda).
+// Cada aparelho grava só o seu pacote, criptografado com a chave do painel, e recebe os dos outros. Em cada marca vale a mudança mais recente.
+const SN_ROT = 'painel-rotina-msg', SN_PT = 'painel-pontos-lidos', SN_ME = 'painel-sinc', SN_DIAS = 33;
+let SINC = null, SN_OC = false, SN_REP = false, SN_ENV = '', SN_OK = 0, SN_ULT = 0, SN_LIDO = {};
+const snLerK = (L, k) => { try{ return JSON.parse(L.getItem(k)) || {}; }catch(e){ return {}; } };
+const snCorte = n => new Date(Date.now() - n*864e5).toISOString().slice(0,10);
+function snAtual(L){ // as marcas deste aparelho em uma lista simples: chave -> valor
+  const o = {}, c = snCorte(SN_DIAS), env = snLerK(L, SN_ROT).env || {}, pt = snLerK(L, SN_PT);
+  Object.keys(env).forEach(n => env[n].forEach(r => { if(r && r.d >= c) o['e|'+n+'|'+r.mes+'|'+r.d] = r; }));
+  Object.keys(pt).forEach(k => { if(pt[k] && pt[k].d >= c) o['p|'+k] = pt[k]; });
+  return o;
+}
+function snAnota(L){ // anota a hora do que mudou aqui desde a última vez; marca desfeita fica registrada como vazia
+  const me = snLerK(L, SN_ME), novo = !me.dev, at = snAtual(L), ag = Date.now(), c = snCorte(SN_DIAS), m = {};
+  if(novo) me.dev = [...crypto.getRandomValues(new Uint8Array(8))].map(x => x.toString(16).padStart(2,'0')).join('');
+  const a = me.m || {};
+  Object.keys(a).forEach(k => { const [t, v] = a[k]; if(v ? v.d < c : t < ag - 45*864e5) return; m[k] = (v && !at[k]) ? [ag, null] : a[k]; });
+  Object.keys(at).forEach(k => { if(!m[k] || JSON.stringify(m[k][1]) !== JSON.stringify(at[k])) m[k] = [novo ? Date.parse(at[k].d) : ag, at[k]]; });
+  me.m = m; L.setItem(SN_ME, JSON.stringify(me)); return me;
+}
+function snJunta(L, me, outros){ // junta os pacotes dos outros aparelhos e devolve se algo mudou aqui
+  const c = snCorte(SN_DIAS), lim = Date.now() + 6e5, muda = []; let rot = snLerK(L, SN_ROT), mudou = false;
+  outros.forEach(p => Object.keys(p.m || {}).forEach(k => { const r = p.m[k], q = me.m[k]; if(!Array.isArray(r) || !(r[0] <= lim) || (r[1] && !(r[1].d >= c))) return;
+    if(q && (q[0] > r[0] || (q[0] === r[0] && JSON.stringify(q[1]) >= JSON.stringify(r[1])))) return;
+    if(JSON.stringify(q ? q[1] : null) !== JSON.stringify(r[1])) muda.push(k); me.m[k] = r; }));
+  if(muda.length){
+    const pt = snLerK(L, SN_PT); rot.env = rot.env || {};
+    new Set(muda).forEach(k => { const v = me.m[k][1], x = k.split('|');
+      if(x[0] === 'p'){ if(v) pt[k.slice(2)] = v; else delete pt[k.slice(2)]; return; }
+      const l = (rot.env[x[1]] || []).filter(r => !(r.mes === x[2] && r.d === x[3])); if(v) l.push(v); l.sort((a,b) => a.d < b.d ? -1 : a.d > b.d ? 1 : 0); rot.env[x[1]] = l; });
+    L.setItem(SN_PT, JSON.stringify(pt)); mudou = true;
+  }
+  outros.forEach(p => { const o = p.o; if(!o || !o.mes || !o.por) return; rot.obs = rot.obs || {}; // desde quando cada loja está sem venda nova: vale a observação mais antiga do mesmo total
+    if(!rot.obs.mes){ rot.obs = o; mudou = true; return; } if(rot.obs.mes !== o.mes) return; rot.obs.por = rot.obs.por || {};
+    Object.keys(o.por).forEach(n => { const r = o.por[n], q = rot.obs.por[n]; if(r && (!q || r.c > q.c || (r.c === q.c && r.d < q.d))){ rot.obs.por[n] = {c:r.c, d:r.d}; mudou = true; } }); });
+  if(mudou) L.setItem(SN_ROT, JSON.stringify(rot));
+  L.setItem(SN_ME, JSON.stringify(me)); return mudou;
+}
+async function cifrar(bits, txt){
+  const aes = await crypto.subtle.importKey('raw', bits.slice(0,32), 'AES-CBC', false, ['encrypt']);
+  const mac = await crypto.subtle.importKey('raw', bits.slice(32,64), {name:'HMAC',hash:'SHA-256'}, false, ['sign']);
+  const iv = crypto.getRandomValues(new Uint8Array(16)), ct = new Uint8Array(await crypto.subtle.encrypt({name:'AES-CBC', iv}, aes, new TextEncoder().encode(txt)));
+  const msg = new Uint8Array(16+ct.length); msg.set(iv); msg.set(ct, 16); let s = ''; for(let i=0;i<ct.length;i+=8192) s += String.fromCharCode(...ct.subarray(i, i+8192));
+  return JSON.stringify({iv:b64s(iv), ct:btoa(s), mac:b64s(new Uint8Array(await crypto.subtle.sign('HMAC', mac, msg)))});
+}
+function snInforma(mudou){ try{ const j = document.querySelector('iframe:last-of-type').contentWindow; if(SINC && j.__sinc) j.__sinc({ok:SN_OK}, !!mudou); }catch(e){} }
+async function snPacote(me, pac){ // passou do tamanho que o Google guarda: manda só as marcas dos últimos 14 dias, em vez de parar
+  const c = await cifrar(BITS, pac); if(c.length <= 105000) return c; const l = snCorte(14), m = {};
+  Object.keys(me.m).forEach(k => { const [t, v] = me.m[k]; if(v ? v.d >= l : t > Date.now() - 14*864e5) m[k] = me.m[k]; }); return cifrar(BITS, JSON.stringify({tipo:'sinc', m}));
+}
+async function sincronizar(agora){ // agora = você acabou de marcar algo; sem isso, no máximo uma vez a cada 20 s
+  if(!BITS || document.body.dataset.estado !== 'aberto') return;
+  if(SN_OC){ if(agora) SN_REP = true; return; }
+  if(!agora && Date.now() - SN_ULT < 20000) return;
+  SN_OC = true;
+  try{
+    if(!SINC){ const r = await fetch('sinc.json?t=' + Date.now(), {cache: 'no-store'}); if(!r.ok) return; SINC = JSON.parse(await decifrar(BITS, await r.json())); snInforma(); }
+    do{
+      SN_REP = false; SN_ULT = Date.now();
+      const L = localStorage, me = snAnota(L), pac = JSON.stringify({tipo:'sinc', m:me.m, o:snLerK(L, SN_ROT).obs}), q = {k:SINC.chave};
+      if(pac !== SN_ENV){ q.d = me.dev; q.c = await snPacote(me, pac); }
+      const corpo = JSON.stringify(q), r = await fetch(SINC.url, {method:'POST', body:corpo, headers:{'Content-Type':'text/plain;charset=utf-8'}, credentials:'omit', keepalive:corpo.length < 60000});
+      const R = await r.json(); if(!R.ok) throw new Error(R.erro || 'sinc'); if(q.d) SN_ENV = pac;
+      const outros = []; for(const d of Object.keys(R.s || {})){ if(d === me.dev) continue;
+        try{ if(!SN_LIDO[d] || SN_LIDO[d].c !== R.s[d]) SN_LIDO[d] = {c:R.s[d], p:JSON.parse(await decifrar(BITS, JSON.parse(R.s[d])))}; if(SN_LIDO[d].p.tipo === 'sinc') outros.push(SN_LIDO[d].p); }catch(e){} }
+      SN_OK = Date.now(); snInforma(snJunta(L, snAnota(L), outros));
+    } while(SN_REP);
+  }catch(e){ snInforma(); } finally{ SN_OC = false; }
+}
+window.__sincMudou = () => { if(SINC) sincronizar(true); };
 // Atualização automática: a cada 3 min e quando você volta para a aba, confere se há publicação nova (painel.json) e, se houver, troca o painel
 // mantendo a seção, o mês, o filtro e a rolagem em que você estava. Se algo falhar, não faz nada (o painel atual continua na tela).
 const LER_ESTADO = 'JSON.stringify({rota:rota,mesSel:mesSel,sel:[...sel],repAba:repAba,repMes:repMes,repSel:repSel,repSelI:repSelI,repSelV:repSelV,finAba:finAba,finPer:finPer,finConc:finConc,finSit:finSit,campAba:campAba,y:window.scrollY})';
@@ -95,14 +165,14 @@ async function atualizarPainel(){
     f.addEventListener('load', () => {
       try{ if(st) f.contentWindow.eval(volta(st)); }catch(e){}
       try{ if(vendas && f.contentWindow.__aplicarVendas) f.contentWindow.__aplicarVendas(vendas); }catch(e){}
-      if(velho) velho.remove();
+      if(velho) velho.remove(); snInforma();
     });
     f.srcdoc = html; document.body.append(f); P = Q; CT = Q.ct;
   }catch(e){} finally{ ATU = false; }
 }
-setInterval(atualizarPainel, 180000);
-document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible') atualizarPainel(); });
-addEventListener('focus', atualizarPainel);
+setInterval(() => { atualizarPainel(); if(document.visibilityState === 'visible') sincronizar(); }, 180000);
+document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible'){ atualizarPainel(); sincronizar(); } });
+addEventListener('focus', () => { atualizarPainel(); sincronizar(); });
 async function abrirComSenha(pw, lembrar){
   const bits = await chaveDaSenha(pw), html = await decifrar(bits);
   if(lembrar){ try{ localStorage.setItem('cofre_k', b64s(bits)); }catch(e){} }
