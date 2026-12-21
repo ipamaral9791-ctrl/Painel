@@ -236,6 +236,77 @@ def ler_google(agora, ant):
 def sem_hora(g):
     return {k: {a: b for a, b in v.items() if a not in ('lido', 'mudou')} for k, v in (g or {}).items()}
 
+# ---- Networking (RJ e Recife), 21/12/2026: painel "Vendas por Polo" do Vitrúvio, só para visualizar na primeira página ----
+# O endereço fica em robo/config.json (chave "networking"), criptografado. Se a leitura falhar, mantém a anterior:
+# nada aqui pode parar a leitura das concessionárias.
+def celulas_nw(tr):
+    return [(re.sub(r'\s+', ' ', html.unescape(re.sub(r'<[^>]+>', ' ', c))).strip(), a)
+            for a, c in re.findall(r'(?s)<t[dh]([^>]*)>(.*?)</t[dh]>', tr)]
+
+
+def fundo_nw(estilo):
+    m = re.search(r'background-color:\s*([#\w]+)', estilo or '', re.I)
+    return m.group(1).lower() if m else ''
+
+
+def ler_networking(agora, ant):
+    velho = (ant or {}).get('networking')
+    try:
+        cfg = decifrar(json.load(open('robo/config.json', encoding='utf-8'))) or {}
+        url = cfg.get('networking')
+        if not url:
+            return velho
+        for tent in range(1, 3):
+            try:
+                r = subprocess.run(['google-chrome', '--headless=new', '--no-sandbox', '--disable-gpu', '--virtual-time-budget=20000',
+                                    '--dump-dom', url], capture_output=True, text=True, timeout=150)
+                dom = r.stdout
+            except subprocess.TimeoutExpired:
+                dom = ''
+            linhas = [celulas_nw(tr) for tr in re.findall(r'(?s)<tr[^>]*>(.*?)</tr>', dom)]
+            dia = vendas = conv = None
+            sem, unid, total, atual = [], [], None, None
+            for i, cel in enumerate(linhas):
+                tx = [c for c, _ in cel]
+                if len(tx) >= 3 and re.search(r'VENDAS\s*DO\s*DIA', tx[1], re.I):
+                    dia = to_num(tx[2])
+                if len(tx) >= 3 and re.search(r'VENDAS\s*NO\s*M', tx[1], re.I):
+                    vendas = to_num(tx[2])
+                if tx and re.search(r'TAXA\s*DE\s*CONVERS', tx[0], re.I) and i + 1 < len(linhas) and linhas[i + 1]:
+                    conv = to_num(linhas[i + 1][0][0])
+                if tx and tx[0].upper() == 'UNIDADE':
+                    sem = [x for x in tx if re.match(r'SEMANA', x, re.I)]
+                n = len(sem)
+                if not n or len(tx) != n + 3:
+                    continue
+                m = re.match(r'^\d+\s*\|\s*(.+)$', tx[0])
+                if m or tx[0].upper() == 'TOTAL':
+                    linha = {'meta': to_num(tx[1]), 's': [to_num(x) for x in tx[2:2 + n]], 't': to_num(tx[2 + n])}
+                    if m:
+                        nome = re.sub(r'^NETWORKING\s*[-–]\s*', '', m.group(1).strip(), flags=re.I)
+                        unid.append({'n': nome, **linha})
+                        # semana atual: a célula de semana com fundo diferente das outras (o Vitrúvio pinta de escuro)
+                        fundos = [fundo_nw(a) for _, a in cel[2:2 + n]]
+                        dif = [k for k, f in enumerate(fundos) if f and fundos.count(f) == 1]
+                        if len(dif) == 1 and len(set(fundos)) == 2:
+                            atual = dif[0] + 1
+                    else:
+                        total = linha
+            print(f'Networking tentativa {tent}: {len(unid)} unidades; TOTAL: {total is not None}')
+            if unid and total and vendas is not None:
+                return {'lido': agora.strftime('%Y-%m-%d %H:%M'), 'mes': f'{MESES[agora.month - 1]}/{agora:%y}', 'dia': dia,
+                        'vendas': vendas, 'conv': conv, 'semanas': len(sem), 'semAtual': atual, 'unidades': unid, 'total': total}
+    except Exception as e:
+        print(f'Networking não lido ({type(e).__name__}); mantida a leitura anterior.')
+        return velho
+    print('Networking não lido; mantida a leitura anterior.')
+    return velho
+
+
+def sem_lido(d):
+    return {k: v for k, v in (d or {}).items() if k != 'lido'}
+
+
 def main():
     # sal e iterações do painel principal (públicos): a mesma chave abre painel.json e vendas.json
     try:
@@ -259,10 +330,14 @@ def main():
             ant = None
     obj = {'lido': agora.strftime('%Y-%m-%d %H:%M'), 'mes': f'{MESES[agora.month - 1]}/{agora:%y}', 'n': len(unidades),
            'total': total, 'dia': dia, 'unidades': mapeadas, 'google': ler_google(agora, ant)}
+    nw = ler_networking(agora, ant)
+    if nw:
+        obj['networking'] = nw
 
     # nada mudou? então só regrava 1 vez por hora, para a hora da leitura no painel continuar verdadeira (evita commits à toa)
     try:
         if ant and all(ant.get(k) == obj[k] for k in ('mes', 'total', 'dia', 'unidades')) and sem_hora(ant.get('google')) == sem_hora(obj['google']) \
+                and sem_lido(ant.get('networking')) == sem_lido(obj.get('networking')) \
                 and 0 <= (agora.replace(tzinfo=None) - datetime.strptime(ant['lido'], '%Y-%m-%d %H:%M')).total_seconds() < 55 * 60:
             print('Sem mudança; vendas.json mantido.')
             return
