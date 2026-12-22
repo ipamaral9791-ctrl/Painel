@@ -307,6 +307,38 @@ def sem_lido(d):
     return {k: v for k, v in (d or {}).items() if k != 'lido'}
 
 
+# ---- Histórico por loja (22/12/2026, pedido do Igor: conhecer cada loja a fundo, com projeções) ----
+# Fica dentro do vendas.json (criptografado; o workflow só publica esse arquivo). Por mês:
+#   dias: {'22': {loja: [cotas, crédito]}}  -> foto do acumulado no fim de cada dia (a última leitura do dia vale)
+#   ev:   [['22 14:35', loja, +cotas, +crédito]] -> cada mudança do acumulado entre leituras (dia e hora aproximados da venda;
+#         negativo = estorno ou correção no Vitrúvio). Leitura com intervalo de ~15 min.
+#   ult:  {loja: [cotas, crédito]} -> último valor conhecido, para comparar mesmo que uma leitura falhe para alguma loja
+HIST_MAX = 600_000   # caracteres do histórico; acima disso, sai o mês mais antigo
+
+
+def atualiza_hist(ant, mes, agora, mapeadas):
+    H = json.loads(json.dumps((ant or {}).get('hist') or {}))   # cópia: não mexe na leitura anterior
+    M = H.get(mes) or {'dias': {}, 'ev': [], 'ult': {}}
+    dd, hm = f'{agora:%d}', f'{agora:%d %H:%M}'
+    novos = 0
+    for loja, v in sorted(mapeadas.items()):
+        c, cr = v['cotas'], round(v['credito'] or 0)
+        u = M['ult'].get(loja)
+        if u is not None and (c != u[0] or cr != u[1]):
+            M['ev'].append([hm, loja, round(c - u[0], 2), cr - u[1]])
+            novos += 1
+        M['ult'][loja] = [c, cr]
+    M['dias'][dd] = {loja: list(x) for loja, x in M['ult'].items()}
+    H[mes] = M
+    while len(H) > 1 and len(json.dumps(H, separators=(',', ':'))) > HIST_MAX:
+        mais_velho = min(H, key=lambda m: (int(m[-2:]), MESES.index(m[:3])))
+        if mais_velho == mes:
+            break
+        del H[mais_velho]
+    print(f'histórico: {len(M["dias"])} dias e {len(M["ev"])} mudanças em {mes} ({novos} nesta leitura)')
+    return H, novos
+
+
 def main():
     # sal e iterações do painel principal (públicos): a mesma chave abre painel.json e vendas.json
     try:
@@ -333,10 +365,18 @@ def main():
     nw = ler_networking(agora, ant)
     if nw:
         obj['networking'] = nw
+    novos, dia_novo = 0, False
+    try:   # o histórico nunca pode impedir a atualização das vendas: se falhar, mantém o que já havia
+        dia_novo = bool(ant) and f'{agora:%d}' not in (((ant.get('hist') or {}).get(obj['mes']) or {}).get('dias') or {})   # antes de atualizar
+        obj['hist'], novos = atualiza_hist(ant, obj['mes'], agora, mapeadas)
+    except Exception as e:
+        print(f'histórico não atualizado ({type(e).__name__}); mantido o anterior.')
+        if ant and ant.get('hist'):
+            obj['hist'] = ant['hist']
 
     # nada mudou? então só regrava 1 vez por hora, para a hora da leitura no painel continuar verdadeira (evita commits à toa)
     try:
-        if ant and all(ant.get(k) == obj[k] for k in ('mes', 'total', 'dia', 'unidades')) and sem_hora(ant.get('google')) == sem_hora(obj['google']) \
+        if ant and not novos and not dia_novo and all(ant.get(k) == obj[k] for k in ('mes', 'total', 'dia', 'unidades')) and sem_hora(ant.get('google')) == sem_hora(obj['google']) \
                 and sem_lido(ant.get('networking')) == sem_lido(obj.get('networking')) \
                 and 0 <= (agora.replace(tzinfo=None) - datetime.strptime(ant['lido'], '%Y-%m-%d %H:%M')).total_seconds() < 55 * 60:
             print('Sem mudança; vendas.json mantido.')
