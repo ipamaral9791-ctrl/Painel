@@ -365,6 +365,15 @@ def main():
     nw = ler_networking(agora, ant)
     if nw:
         obj['networking'] = nw
+    # 25/12/2026: histórico mensal do Networking (RJ e Recife) para a Evolução no painel: {mês: {unidade: [cotas, meta]}}; nunca impede a leitura
+    try:
+        obj['nwHist'] = dict((ant or {}).get('nwHist') or {})
+        if nw and nw.get('mes') and nw.get('unidades'):
+            obj['nwHist'][nw['mes']] = {u['n']: [u.get('t'), u.get('meta')] for u in nw['unidades']}
+    except Exception as e:
+        print(f'histórico do Networking não atualizado ({type(e).__name__}).')
+        if ant and ant.get('nwHist'):
+            obj['nwHist'] = ant['nwHist']
     novos, dia_novo = 0, False
     try:   # o histórico nunca pode impedir a atualização das vendas: se falhar, mantém o que já havia
         dia_novo = bool(ant) and f'{agora:%d}' not in (((ant.get('hist') or {}).get(obj['mes']) or {}).get('dias') or {})   # antes de atualizar
