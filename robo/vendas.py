@@ -109,7 +109,7 @@ MAPA_IND = {   # concessionária do dashboard -> unidades na aba CONVERSAO_IND
 }
 MAPA_GASTO = {   # concessionária do dashboard -> nomes na aba CONCESSIONÁRIAS
     'ABSOLUTA BAIXADA': ['ABSOLUTA - SANTOS', 'ABSOLUTA - PRAIA GRANDE'], 'ABSOLUTA IMIRIM': ['ABSOLUTA - IMIRIM'], 'AMANTINNI': ['AMANTINI'],
-    'COTAC': ['COTAC - MOGI', 'COTAC - SUZANO'], 'GRACIANO': ['GRACIANO'], 'GUIAUTO': ['GUIAUTO'], 'LAGOA NORTE': ['LAGOA NORTE'], 'MARKA': ['MARKA'],
+    'COTAC': ['COTAC - MOGI', 'COTAC - SUZANO', 'COTAC'], 'GRACIANO': ['GRACIANO'], 'GUIAUTO': ['GUIAUTO'], 'LAGOA NORTE': ['LAGOA NORTE'], 'MARKA': ['MARKA'],
     'MCV VALADARES': ['MCV - GOVERNADOR VALADARES', 'MCV - MANHUAÇU'], 'PEDRAGON BANDEIRANTES': ['PEDRAGON DF'], 'NOVA': ['NOVA'], 'PRIMARCA': ['PRIMARCA'],
     'SIMCAUTO': ['SIMCAUTO'], 'TAUBATÉ': ['TAUBATÉ'], 'VESSA- VILA VELHA': ['VESSA'], 'PIANNA': ['PIANNA'],
 }
@@ -191,16 +191,20 @@ def ler_gasto(linhas):
     if falta:
         raise ValueError('aba CONCESSIONÁRIAS mudou de formato: faltam ' + ', '.join(falta))
     c, por = {k: col[v] for k, v in nomes.items()}, {}
+    # 28/12/2026: colunas opcionais do Marketing (Remalho puxado e leads novos puxados); se sumirem, nada quebra
+    opc = {k: next((col[v] for v in vs if v in col), None) for k, vs in (('rem', ('REMALHOPUXADOS',)), ('novos', ('LEADSNOVOSPUXADOS', 'LEADSPUXADOS')))}
+    opc = {k: v for k, v in opc.items() if v is not None}
     for r in linhas[cab + 1:]:
         n = cel_g(r, 1)
         if not n: continue
         if re.match('CONCESSION', n, re.I): break
         ant, cpl = num_g(cel_g(r, c['ant'])), num_g(cel_g(r, c['cpl']))
         por[norm(n)] = {'ant': ant, 'atual': num_g(cel_g(r, c['atual'])), 'leads': num_g(cel_g(r, c['leads'])), 'leadsAnt': ant / cpl if cpl > 0 else 0.0}
+        por[norm(n)].update({k: num_g(cel_g(r, ci)) for k, ci in opc.items()})
     res = {}
     for nome, ns in MAPA_GASTO.items():
         us = [por[norm(x)] for x in ns if norm(x) in por]
-        if us: res[nome] = {k: round(sum(x[k] for x in us), 2) for k in ('ant', 'atual', 'leads', 'leadsAnt')}
+        if us: res[nome] = {k: round(sum(x.get(k, 0.0) for x in us), 2) for k in ('ant', 'atual', 'leads', 'leadsAnt') + tuple(opc)}
     if len(res) < 10:
         raise ValueError(f'só {len(res)} concessionárias na aba CONCESSIONÁRIAS')
     data = next((m.group(0) for r in linhas[:cab + 1] for x in r for m in [re.fullmatch(r'\s*(\d{2}/\d{2}/\d{4})\s*', x)] if m), '').strip()
